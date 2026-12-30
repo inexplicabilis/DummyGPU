@@ -1,0 +1,17 @@
+[package]
+name = "dummygpu-kmd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "dummygpu_kmd"
+crate-type = ["rlib", "staticlib"]
+
+[features]
+default = ["std"]
+std = ["dummygpu-shared/std"]
+kernel = []
+
+[dependencies]
+dummygpu-shared = { path = "../dummygpu-shared", default-features = false }

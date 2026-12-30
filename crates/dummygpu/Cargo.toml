@@ -1,0 +1,27 @@
+[package]
+name = "dummygpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI tool to initialize, name, configure, and monitor artificial WDDM 2.4 dummy GPUs in Windows Task Manager"
+
+[[bin]]
+name = "dummygpu"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+dummygpu-shared = { path = "../dummygpu-shared" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }

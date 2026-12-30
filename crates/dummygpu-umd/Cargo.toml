@@ -1,0 +1,12 @@
+[package]
+name = "dummygpu-umd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "dummygpu_umd"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dummygpu-shared = { path = "../dummygpu-shared" }

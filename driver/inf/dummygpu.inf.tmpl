@@ -1,0 +1,77 @@
+;===============================================================================
+; DummyGPU WDDM 2.4 Render-Only Virtual Display Driver INF
+;
+; Binds root-enumerated artificial dummy GPU devices (`ROOT\DummyGpu`) created
+; by `dummygpu.exe` so each named instance registers with `dxgkrnl.sys` and
+; appears as its own GPU in Windows Task Manager -> Performance.
+;===============================================================================
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+DriverVer   = {{DRIVER_DATE}},{{DRIVER_VERSION}}
+CatalogFile = dummygpu.cat
+PnpLockDown = 1
+
+[DestinationDirs]
+DefaultDestDir        = 12
+DummyGpu.CopyKmd      = 12
+DummyGpu.CopyUmd      = 11
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+dummygpu_kmd.sys = 1
+dummygpu_umd.dll = 1
+
+[Manufacturer]
+%ManufacturerName% = DummyGpuModels,NTamd64.10.0
+
+[DummyGpuModels.NTamd64.10.0]
+%DummyGpu.DeviceDesc% = DummyGpu_Install, ROOT\DummyGpu
+%DummyGpu.DeviceDesc% = DummyGpu_Install, DummyGpu\RenderOnlyWddm24
+
+[DummyGpu_Install]
+FeatureScore = F6
+CopyFiles    = DummyGpu.CopyKmd, DummyGpu.CopyUmd
+AddReg       = DummyGpu.SoftwareSettings
+
+[DummyGpu_Install.Services]
+AddService = DummyGpuKmd, 0x00000002, DummyGpu_Service_Inst, DummyGpu_EventLog_Inst
+
+[DummyGpu_Service_Inst]
+DisplayName    = %DummyGpu.ServiceDesc%
+ServiceType    = 1                  ; SERVICE_KERNEL_DRIVER
+StartType      = 3                  ; SERVICE_DEMAND_START
+ErrorControl   = 0                  ; SERVICE_ERROR_IGNORE
+ServiceBinary  = %12%\dummygpu_kmd.sys
+LoadOrderGroup = Video
+
+[DummyGpu_EventLog_Inst]
+AddReg = DummyGpu_EventLog_AddReg
+
+[DummyGpu_EventLog_AddReg]
+HKR,,EventMessageFile,0x00020000,"%SystemRoot%\System32\IoLogMsg.dll;%SystemRoot%\System32\drivers\dummygpu_kmd.sys"
+HKR,,TypesSupported,0x00010001,7
+
+[DummyGpu.CopyKmd]
+dummygpu_kmd.sys
+
+[DummyGpu.CopyUmd]
+dummygpu_umd.dll
+
+[DummyGpu.SoftwareSettings]
+HKR,, InstalledDisplayDrivers, 0x00010000, dummygpu_umd
+HKR,, UserModeDriverName,      0x00010000, dummygpu_umd.dll
+HKR,, UserModeDriverGUID,      0x00000000, "{D0016750-7500-4A1E-B000-000000000001}"
+HKR,, VgaCompatible,           0x00010001, 0
+HKR,, RenderOnly,              0x00010001, 1
+
+[Strings]
+ManufacturerName     = "DummyGPU Project"
+DiskName             = "DummyGPU WDDM 2.4 Driver Package"
+DummyGpu.DeviceDesc  = "DummyGPU Artificial Display Adapter"
+DummyGpu.ServiceDesc = "DummyGPU WDDM 2.4 Kernel-Mode Miniport Service"
