@@ -77,6 +77,44 @@ typedef struct _DUMMY_KMD_CONTEXT {
     PVOID              RustState;
 } DUMMY_KMD_CONTEXT, *PDUMMY_KMD_CONTEXT;
 
+/* ---- Portable Pool & String Helpers (Windows 10 & Windows 11 WDK) ---- */
+
+static PVOID AllocZeroPool(BOOLEAN NonPaged, SIZE_T Bytes) {
+    PVOID ptr = NULL;
+#if defined(POOL_FLAG_NON_PAGED) && defined(NTDDI_WIN10_VB) && (NTDDI_VERSION >= NTDDI_WIN10_VB)
+    ptr = ExAllocatePool2(
+        NonPaged ? POOL_FLAG_NON_PAGED : POOL_FLAG_PAGED,
+        Bytes,
+        DUMMYGPU_POOL_TAG
+    );
+#else
+#pragma warning(push)
+#pragma warning(disable: 4996)
+    ptr = ExAllocatePoolWithTag(
+        NonPaged ? NonPagedPoolNx : PagedPool,
+        Bytes,
+        DUMMYGPU_POOL_TAG
+    );
+#pragma warning(pop)
+    if (ptr) {
+        RtlZeroMemory(ptr, Bytes);
+    }
+#endif
+    return ptr;
+}
+
+static VOID CopyWStr(WCHAR* Dst, SIZE_T DstChars, PCWSTR Src) {
+    if (!Dst || DstChars == 0) return;
+    SIZE_T i = 0;
+    if (Src) {
+        while (i + 1 < DstChars && Src[i] != L'\0') {
+            Dst[i] = Src[i];
+            i++;
+        }
+    }
+    Dst[i] = L'\0';
+}
+
 /* ---- Registry Helpers ---- */
 
 static VOID ReadRegDword(HANDLE Key, PCWSTR Name, ULONG* OutValue) {
@@ -106,10 +144,9 @@ static VOID ReadRegWString(HANDLE Key, PCWSTR Name, WCHAR* OutBuf, ULONG OutChar
     RtlInitUnicodeString(&valueName, Name);
 
     ULONG allocLen = sizeof(KEY_VALUE_PARTIAL_INFORMATION) + (OutChars * sizeof(WCHAR));
-    PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)ExAllocatePool2(
-        POOL_FLAG_PAGED,
-        allocLen,
-        DUMMYGPU_POOL_TAG
+    PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)AllocZeroPool(
+        FALSE,
+        allocLen
     );
     if (!info) {
         return;
@@ -230,17 +267,16 @@ static NTSTATUS APIENTRY DummyAddDevice(
         return STATUS_INVALID_PARAMETER;
     }
 
-    PDUMMY_KMD_CONTEXT ctx = (PDUMMY_KMD_CONTEXT)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED,
-        sizeof(DUMMY_KMD_CONTEXT),
-        DUMMYGPU_POOL_TAG
+    PDUMMY_KMD_CONTEXT ctx = (PDUMMY_KMD_CONTEXT)AllocZeroPool(
+        TRUE,
+        sizeof(DUMMY_KMD_CONTEXT)
     );
     if (!ctx) {
         return STATUS_NO_MEMORY;
     }
 
     SIZE_T rustSize = dummygpu_adapter_size();
-    ctx->RustState = ExAllocatePool2(POOL_FLAG_NON_PAGED, rustSize, DUMMYGPU_POOL_TAG);
+    ctx->RustState = AllocZeroPool(TRUE, rustSize);
     if (!ctx->RustState) {
         ExFreePoolWithTag(ctx, DUMMYGPU_POOL_TAG);
         return STATUS_NO_MEMORY;
@@ -544,6 +580,7 @@ static NTSTATUS APIENTRY DummyQueryAdapterInfo(
             return STATUS_SUCCESS;
         }
 
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_4)
         case DXGKQAITYPE_ADAPTERPERFDATA: {
             if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_ADAPTER_PERFDATA)) {
                 return STATUS_BUFFER_TOO_SMALL;
@@ -585,26 +622,23 @@ static NTSTATUS APIENTRY DummyQueryAdapterInfo(
             }
             DXGK_GPUVERSION* gv = (DXGK_GPUVERSION*)pQueryAdapterInfo->pOutputData;
             RtlZeroMemory(gv, sizeof(DXGK_GPUVERSION));
-            wcscpy_s(gv->BiosVersion, ARRAYSIZE(gv->BiosVersion), L"DummyGPU vBIOS 1.0");
-            wcscpy_s(gv->GpuArchitecture, ARRAYSIZE(gv->GpuArchitecture), L"DummyGPU WDDM 2.4");
+            CopyWStr(gv->BiosVersion, ARRAYSIZE(gv->BiosVersion), L"DummyGPU vBIOS 1.0");
+            CopyWStr(gv->GpuArchitecture, ARRAYSIZE(gv->GpuArchitecture), L"DummyGPU WDDM 2.4");
             return STATUS_SUCCESS;
         }
+#endif
 
-        case DXGKQAITYPE_PHYSICALADAPTERDEVICEIDS: {
-            if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_PHYSICALADAPTERDEVICEIDS)) {
+        case DXGKQAITYPE_PHYSICALADAPTERCAPS: {
+            if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_PHYSICALADAPTERCAPS)) {
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            DUMMY_GPU_CONFIG_RAW cfg;
-            dummygpu_adapter_get_config(ctx->RustState, &cfg);
-            DXGK_PHYSICALADAPTERDEVICEIDS* ids =
-                (DXGK_PHYSICALADAPTERDEVICEIDS*)pQueryAdapterInfo->pOutputData;
-            RtlZeroMemory(ids, sizeof(DXGK_PHYSICALADAPTERDEVICEIDS));
-            ids->VendorID = cfg.VendorId;
-            ids->DeviceID = cfg.DeviceId;
-            ids->SubVendorID = cfg.VendorId;
-            ids->SubSystemID = cfg.SubSysId;
-            ids->RevisionID = cfg.Revision;
-            ids->BusType = 0;
+            DXGK_PHYSICALADAPTERCAPS* pac =
+                (DXGK_PHYSICALADAPTERCAPS*)pQueryAdapterInfo->pOutputData;
+            RtlZeroMemory(pac, sizeof(DXGK_PHYSICALADAPTERCAPS));
+            pac->NumExecutionNodes = (WORD)dummygpu_adapter_get_engine_count(ctx->RustState);
+            pac->PagingNodeIndex = 0;
+            pac->Flags.GpuMmuSupported = 1;
+            pac->Flags.IoMmuSupported = 0;
             return STATUS_SUCCESS;
         }
 

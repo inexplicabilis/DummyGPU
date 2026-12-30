@@ -33,6 +33,8 @@ pub struct ToolchainPaths {
     pub sdk_version: Option<String>,
     pub signtool: Option<PathBuf>,
     pub wdk_km_include: Option<PathBuf>,
+    pub wdk_shared_include: Option<PathBuf>,
+    pub wdk_km_crt_include: Option<PathBuf>,
     pub wdk_km_lib: Option<PathBuf>,
     pub inf2cat: Option<PathBuf>,
 }
@@ -169,7 +171,15 @@ pub fn check_secure_boot() -> Option<bool> {
 
 pub fn detect_toolchain() -> ToolchainPaths {
     let (msvc_cl, msvc_link) = detect_msvc();
-    let (sdk_version, signtool, wdk_km_include, wdk_km_lib, inf2cat) = detect_windows_kits();
+    let (
+        sdk_version,
+        signtool,
+        wdk_km_include,
+        wdk_shared_include,
+        wdk_km_crt_include,
+        wdk_km_lib,
+        inf2cat,
+    ) = detect_windows_kits();
 
     ToolchainPaths {
         msvc_cl,
@@ -177,6 +187,8 @@ pub fn detect_toolchain() -> ToolchainPaths {
         sdk_version,
         signtool,
         wdk_km_include,
+        wdk_shared_include,
+        wdk_km_crt_include,
         wdk_km_lib,
         inf2cat,
     }
@@ -188,6 +200,8 @@ fn detect_msvc() -> (Option<PathBuf>, Option<PathBuf>) {
     let bases = [
         r"C:\Program Files\Microsoft Visual Studio",
         r"C:\Program Files (x86)\Microsoft Visual Studio",
+        r"D:\Program Files\Microsoft Visual Studio",
+        r"D:\Program Files (x86)\Microsoft Visual Studio",
     ];
 
     for base in bases {
@@ -219,7 +233,70 @@ fn detect_msvc() -> (Option<PathBuf>, Option<PathBuf>) {
             }
         }
     }
+
+    // Fallback: check PATH (e.g. when running inside VS Developer Command Prompt or EWDK)
+    if let (Some(cl), Some(link)) = (find_on_path("cl.exe"), find_on_path("link.exe")) {
+        return (Some(cl), Some(link));
+    }
+
     (None, None)
+}
+
+fn find_on_path(exe: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(exe);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn candidate_kits_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for env_key in ["WDK_DIR", "WindowsSdkDir", "WDKContentRoot"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let p = PathBuf::from(val);
+            if p.exists() && !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    unsafe {
+        for subkey in [
+            r"SOFTWARE\Microsoft\Windows Kits\Installed Roots",
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots",
+        ] {
+            let wsub = to_wide_nul(subkey);
+            let mut hkey = ptr::null_mut();
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, wsub.as_ptr(), 0, KEY_READ, &mut hkey) == 0 {
+                if let Some(root_str) = crate::registry::get_reg_sz(hkey, "KitsRoot10") {
+                    let p = PathBuf::from(root_str);
+                    if p.exists() && !roots.contains(&p) {
+                        roots.push(p);
+                    }
+                }
+                RegCloseKey(hkey);
+            }
+        }
+    }
+
+    for fallback in [
+        r"C:\Program Files (x86)\Windows Kits\10",
+        r"C:\Program Files\Windows Kits\10",
+        r"D:\Program Files (x86)\Windows Kits\10",
+        r"D:\Windows Kits\10",
+    ] {
+        let p = PathBuf::from(fallback);
+        if p.exists() && !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+
+    roots
 }
 
 fn detect_windows_kits() -> (
@@ -228,76 +305,109 @@ fn detect_windows_kits() -> (
     Option<PathBuf>,
     Option<PathBuf>,
     Option<PathBuf>,
+    Option<PathBuf>,
+    Option<PathBuf>,
 ) {
-    let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10");
-    let inc_root = kits.join("Include");
-    let lib_root = kits.join("Lib");
-    let bin_root = kits.join("bin");
-
-    let mut versions: Vec<String> = std::fs::read_dir(&inc_root)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| name.starts_with("10.0."))
-        .collect();
-    versions.sort();
-    versions.reverse();
-
-    let sdk_version = versions.first().cloned();
+    let mut sdk_version = None;
     let mut signtool = None;
     let mut wdk_km_include = None;
+    let mut wdk_shared_include = None;
+    let mut wdk_km_crt_include = None;
     let mut wdk_km_lib = None;
-
-    for v in &versions {
-        if signtool.is_none() {
-            let st = bin_root.join(v).join("x64").join("signtool.exe");
-            if st.exists() {
-                signtool = Some(st);
-            }
-        }
-        if wdk_km_include.is_none() {
-            let km_inc = inc_root.join(v).join("km");
-            if km_inc.join("dispmprt.h").exists() && km_inc.join("d3dkmddi.h").exists() {
-                wdk_km_include = Some(km_inc);
-            }
-        }
-        if wdk_km_lib.is_none() {
-            let km_lib = lib_root.join(v).join("km").join("x64");
-            if km_lib.join("dxgkrnl.lib").exists() {
-                wdk_km_lib = Some(km_lib);
-            }
-        }
-    }
-
     let mut inf2cat = None;
-    for candidate in [
-        kits.join("bin").join("x86").join("inf2cat.exe"),
-        kits.join("bin").join("x64").join("inf2cat.exe"),
-    ] {
-        if candidate.exists() {
-            inf2cat = Some(candidate);
-            break;
+
+    for kits in candidate_kits_roots() {
+        let inc_root = kits.join("Include");
+        let lib_root = kits.join("Lib");
+        let bin_root = kits.join("bin");
+
+        let mut versions: Vec<String> = std::fs::read_dir(&inc_root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.starts_with("10.0."))
+            .collect();
+        versions.sort();
+        versions.reverse();
+
+        if sdk_version.is_none() {
+            sdk_version = versions.first().cloned();
         }
-    }
-    if inf2cat.is_none() {
+
         for v in &versions {
-            for arch in ["x86", "x64"] {
-                let c = bin_root.join(v).join(arch).join("inf2cat.exe");
-                if c.exists() {
-                    inf2cat = Some(c);
+            if signtool.is_none() {
+                let st = bin_root.join(v).join("x64").join("signtool.exe");
+                if st.exists() {
+                    signtool = Some(st);
+                }
+            }
+            if wdk_km_include.is_none() {
+                // In Microsoft WDK 10/11:
+                //   dispmprt.h -> Include\<ver>\km\dispmprt.h
+                //   d3dkmddi.h -> Include\<ver>\shared\d3dkmddi.h
+                let km_inc = inc_root.join(v).join("km");
+                let shared_inc = inc_root.join(v).join("shared");
+                if km_inc.join("dispmprt.h").exists()
+                    && (shared_inc.join("d3dkmddi.h").exists() || km_inc.join("d3dkmddi.h").exists())
+                {
+                    let crt_inc = km_inc.join("crt");
+                    wdk_km_include = Some(km_inc);
+                    if shared_inc.exists() {
+                        wdk_shared_include = Some(shared_inc);
+                    }
+                    if crt_inc.exists() {
+                        wdk_km_crt_include = Some(crt_inc);
+                    }
+                }
+            }
+            if wdk_km_lib.is_none() {
+                // DxgkInitialize is exported by `displib.lib` (and core kernel by `ntoskrnl.lib`).
+                let km_lib = lib_root.join(v).join("km").join("x64");
+                if km_lib.join("displib.lib").exists() && km_lib.join("ntoskrnl.lib").exists() {
+                    wdk_km_lib = Some(km_lib);
+                }
+            }
+        }
+
+        if inf2cat.is_none() {
+            for candidate in [
+                kits.join("bin").join("x86").join("inf2cat.exe"),
+                kits.join("bin").join("x64").join("inf2cat.exe"),
+            ] {
+                if candidate.exists() {
+                    inf2cat = Some(candidate);
                     break;
                 }
             }
-            if inf2cat.is_some() {
-                break;
+        }
+        if inf2cat.is_none() {
+            for v in &versions {
+                for arch in ["x86", "x64"] {
+                    let c = bin_root.join(v).join(arch).join("inf2cat.exe");
+                    if c.exists() {
+                        inf2cat = Some(c);
+                        break;
+                    }
+                }
+                if inf2cat.is_some() {
+                    break;
+                }
             }
         }
     }
 
-    (sdk_version, signtool, wdk_km_include, wdk_km_lib, inf2cat)
+    (
+        sdk_version,
+        signtool,
+        wdk_km_include,
+        wdk_shared_include,
+        wdk_km_crt_include,
+        wdk_km_lib,
+        inf2cat,
+    )
 }
 
 pub fn find_driver_pkg_dir() -> Option<PathBuf> {

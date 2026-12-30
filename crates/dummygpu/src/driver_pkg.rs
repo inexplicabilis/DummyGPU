@@ -30,41 +30,50 @@ pub fn build_driver_package(args: &DriverBuildArgs) -> Result<PathBuf> {
     })?;
     let wdk_inc = tc.wdk_km_include.ok_or_else(|| {
         anyhow!(
-            "Windows Driver Kit (WDK) kernel headers (`dispmprt.h`, `d3dkmddi.h`) not found.\n\
-             Install the Windows 11 WDK matching your SDK ({}) from:\n\
+            "Windows Driver Kit (WDK) kernel headers (`km\\dispmprt.h` + `shared\\d3dkmddi.h`) not found.\n\
+             Install the WDK matching your Windows SDK ({}) from:\n\
              https://learn.microsoft.com/en-us/windows-hardware/drivers/download-the-wdk\n\
+             (Or set `WDK_DIR` to your Windows Kits\\10 root directory.)\n\
              Then re-run `dummygpu driver build`.",
             tc.sdk_version.as_deref().unwrap_or("10.0.26100.0")
         )
     })?;
     let wdk_lib = tc.wdk_km_lib.ok_or_else(|| {
-        anyhow!("Windows Driver Kit (WDK) x64 kernel libs (`dxgkrnl.lib`) not found.")
+        anyhow!("Windows Driver Kit (WDK) x64 kernel libs (`displib.lib`, `ntoskrnl.lib`) not found.")
     })?;
 
+    let msvc_bin_dir = cl.parent().map(Path::to_path_buf);
+    let build_path_env = msvc_bin_dir.as_ref().map(|bin| {
+        let cur = std::env::var("PATH").unwrap_or_default();
+        format!("{};{cur}", bin.display())
+    });
+
     println!("[1/6] Building pure-Rust WDDM 2.4 KMD core staticlib (`dummygpu_kmd.lib`)...");
-    run_checked(
-        Command::new("cargo")
-            .current_dir(&root)
-            .args([
-                "build",
-                "--profile",
-                "kernel",
-                "-p",
-                "dummygpu-kmd",
-                "--no-default-features",
-                "--features",
-                "kernel",
-            ]),
-        "cargo build dummygpu-kmd",
-    )?;
+    let mut kmd_cmd = Command::new("cargo");
+    kmd_cmd.current_dir(&root).args([
+        "build",
+        "--profile",
+        "kernel",
+        "-p",
+        "dummygpu-kmd",
+        "--no-default-features",
+        "--features",
+        "kernel",
+    ]);
+    if let Some(ref p) = build_path_env {
+        kmd_cmd.env("PATH", p);
+    }
+    run_checked(&mut kmd_cmd, "cargo build dummygpu-kmd")?;
 
     println!("[2/6] Building pure-Rust WDDM User-Mode Display Driver (`dummygpu_umd.dll`)...");
-    run_checked(
-        Command::new("cargo")
-            .current_dir(&root)
-            .args(["build", "--release", "-p", "dummygpu-umd"]),
-        "cargo build dummygpu-umd",
-    )?;
+    let mut umd_cmd = Command::new("cargo");
+    umd_cmd
+        .current_dir(&root)
+        .args(["build", "--release", "-p", "dummygpu-umd"]);
+    if let Some(ref p) = build_path_env {
+        umd_cmd.env("PATH", p);
+    }
+    run_checked(&mut umd_cmd, "cargo build dummygpu-umd")?;
 
     let kmd_rust_lib = root
         .join("target")
@@ -79,30 +88,32 @@ pub fn build_driver_package(args: &DriverBuildArgs) -> Result<PathBuf> {
     let kmd_sys_out = out_dir.join(DUMMY_GPU_KMD_FILENAME);
     let umd_dll_out = out_dir.join(DUMMY_GPU_UMD_FILENAME);
 
-    let shared_inc = wdk_inc
-        .parent()
-        .map(|p| p.join("shared"))
+    let shared_inc = tc
+        .wdk_shared_include
+        .or_else(|| wdk_inc.parent().map(|p| p.join("shared")))
         .unwrap_or_else(|| wdk_inc.clone());
 
     println!("[3/6] Compiling WDK WDDM 2.4 ABI shim (`wddm_abi.c`)...");
-    run_checked(
-        Command::new(&cl).args([
-            "/nologo",
-            "/c",
-            "/kernel",
-            "/GS-",
-            "/O2",
-            "/W3",
-            "/D_AMD64_",
-            "/DAMD64",
-            "/D_WIN64",
-            &format!("/I{}", wdk_inc.display()),
-            &format!("/I{}", shared_inc.display()),
-            &format!("/Fo{}", shim_obj.display()),
-            &shim_c.to_string_lossy(),
-        ]),
-        "cl.exe wddm_abi.c",
-    )?;
+    let mut cl_args = vec![
+        "/nologo".to_string(),
+        "/c".to_string(),
+        "/kernel".to_string(),
+        "/GS-".to_string(),
+        "/O2".to_string(),
+        "/W3".to_string(),
+        "/D_AMD64_".to_string(),
+        "/DAMD64".to_string(),
+        "/D_WIN64".to_string(),
+        format!("/I{}", wdk_inc.display()),
+        format!("/I{}", shared_inc.display()),
+    ];
+    if let Some(ref crt_inc) = tc.wdk_km_crt_include {
+        cl_args.push(format!("/I{}", crt_inc.display()));
+    }
+    cl_args.push(format!("/Fo{}", shim_obj.display()));
+    cl_args.push(shim_c.to_string_lossy().to_string());
+
+    run_checked(Command::new(&cl).args(&cl_args), "cl.exe wddm_abi.c")?;
 
     println!("[4/6] Linking `dummygpu_kmd.sys` (Rust core + WDK shim)...");
     run_checked(
@@ -118,7 +129,7 @@ pub fn build_driver_package(args: &DriverBuildArgs) -> Result<PathBuf> {
             &format!("/OUT:{}", kmd_sys_out.display()),
             &shim_obj.to_string_lossy(),
             &kmd_rust_lib.to_string_lossy(),
-            "dxgkrnl.lib",
+            "displib.lib",
             "ntoskrnl.lib",
             "hal.lib",
         ]),
